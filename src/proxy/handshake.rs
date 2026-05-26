@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::time::sleep;
 use tracing::{debug, info, trace, warn};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -59,6 +60,154 @@ const EXPENSIVE_INVALID_SCAN_SATURATION_THRESHOLD: usize = 64;
 const RECENT_USER_RING_SCAN_LIMIT: usize = 32;
 
 type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsFlightWriteMode {
+    Single,
+    Records,
+    RecordsDelay,
+    Chunks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordShape {
+    pub(crate) record_type: u8,
+    pub(crate) version: [u8; 2],
+    pub(crate) len: u16,
+    pub(crate) offset: usize,
+}
+
+impl TlsFlightWriteMode {
+    fn from_env() -> Self {
+        match std::env::var("TELEMT_TLS_FLIGHT_WRITE_MODE")
+            .ok()
+            .as_deref()
+        {
+            Some("records") => Self::Records,
+            Some("records_delay") => Self::RecordsDelay,
+            Some("chunks") => Self::Chunks,
+            _ => Self::Single,
+        }
+    }
+}
+
+fn tls_flight_delay_range_from_env() -> (u64, u64) {
+    let min = std::env::var("TELEMT_TLS_FLIGHT_DELAY_MIN_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(15);
+    let max = std::env::var("TELEMT_TLS_FLIGHT_DELAY_MAX_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(45);
+    if min <= max { (min, max) } else { (max, min) }
+}
+
+pub(crate) fn parse_tls_records_shape(response: &[u8]) -> Vec<RecordShape> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 5 <= response.len() {
+        let record_type = response[pos];
+        let version = [response[pos + 1], response[pos + 2]];
+        let len = u16::from_be_bytes([response[pos + 3], response[pos + 4]]);
+        let body_len = usize::from(len);
+        if pos + 5 + body_len > response.len() {
+            break;
+        }
+        out.push(RecordShape {
+            record_type,
+            version,
+            len,
+            offset: pos,
+        });
+        pos += 5 + body_len;
+    }
+    out
+}
+
+fn split_response_into_chunks(response: &[u8]) -> Vec<&[u8]> {
+    // Deterministic chunking per response shape (no byte mutations).
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (response.len() as u64);
+    if let Some(b) = response.first() {
+        seed ^= (*b as u64) << 32;
+    }
+    let mut chunks = Vec::new();
+    let mut pos = 0usize;
+    while pos < response.len() {
+        // xorshift64*
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        let rnd = seed.wrapping_mul(0x2545F4914F6CDD1D);
+        let sz = 24usize + (rnd as usize % 57); // 24..80
+        let end = (pos + sz).min(response.len());
+        chunks.push(&response[pos..end]);
+        pos = end;
+    }
+    chunks
+}
+
+async fn write_tls_flight_with_mode<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: &[u8],
+    mode: TlsFlightWriteMode,
+    peer: SocketAddr,
+) -> Result<(), ProxyError> {
+    match mode {
+        TlsFlightWriteMode::Single => {
+            writer.write_all(response).await.map_err(ProxyError::Io)?;
+            writer.flush().await.map_err(ProxyError::Io)?;
+            Ok(())
+        }
+        TlsFlightWriteMode::Records | TlsFlightWriteMode::RecordsDelay => {
+            let shape = parse_tls_records_shape(response);
+            let total_parsed = shape
+                .last()
+                .map(|r| r.offset + 5 + usize::from(r.len))
+                .unwrap_or(0);
+            if shape.is_empty() || total_parsed != response.len() {
+                writer.write_all(response).await.map_err(ProxyError::Io)?;
+                writer.flush().await.map_err(ProxyError::Io)?;
+                return Ok(());
+            }
+            let (dmin, dmax) = tls_flight_delay_range_from_env();
+            for (idx, rec) in shape.iter().enumerate() {
+                let start = rec.offset;
+                let end = start + 5 + usize::from(rec.len);
+                writer
+                    .write_all(&response[start..end])
+                    .await
+                    .map_err(ProxyError::Io)?;
+                writer.flush().await.map_err(ProxyError::Io)?;
+                if matches!(mode, TlsFlightWriteMode::RecordsDelay) && idx + 1 < shape.len() {
+                    let span = dmax.saturating_sub(dmin) + 1;
+                    let delay_ms = if dmin == dmax {
+                        dmin
+                    } else {
+                        let jitter_seed =
+                            (peer.port() as u64) ^ ((idx as u64) << 16) ^ (response.len() as u64);
+                        dmin + (jitter_seed % span)
+                    };
+                    trace!(
+                        peer = %peer,
+                        record_index = idx,
+                        delay_ms = delay_ms,
+                        "TLS flight records_delay inter-record sleep"
+                    );
+                    sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+            Ok(())
+        }
+        TlsFlightWriteMode::Chunks => {
+            for chunk in split_response_into_chunks(response) {
+                writer.write_all(chunk).await.map_err(ProxyError::Io)?;
+                writer.flush().await.map_err(ProxyError::Io)?;
+            }
+            Ok(())
+        }
+    }
+}
 
 #[cfg(test)]
 const AUTH_PROBE_BACKOFF_BASE_MS: u64 = 1;
@@ -1532,16 +1681,29 @@ where
     // distinguishability between success and fail-closed handshakes.
     maybe_apply_server_hello_delay(config).await;
 
-    debug!(peer = %peer, response_len = response.len(), "Sending TLS ServerHello");
+    let write_mode = TlsFlightWriteMode::from_env();
+    let shape = parse_tls_records_shape(&response);
+    let records_log = shape
+        .iter()
+        .map(|r| {
+            format!(
+                "type=0x{:02x} ver={:02x}{:02x} len={}",
+                r.record_type, r.version[0], r.version[1], r.len
+            )
+        })
+        .collect::<Vec<_>>();
+    debug!(
+        peer = %peer,
+        response_len = response.len(),
+        record_count = shape.len(),
+        records = ?records_log,
+        write_mode = ?write_mode,
+        "Sending TLS ServerHello"
+    );
 
-    if let Err(e) = writer.write_all(&response).await {
-        warn!(peer = %peer, error = %e, "Failed to write TLS ServerHello");
-        return HandshakeResult::Error(ProxyError::Io(e));
-    }
-
-    if let Err(e) = writer.flush().await {
-        warn!(peer = %peer, error = %e, "Failed to flush TLS ServerHello");
-        return HandshakeResult::Error(ProxyError::Io(e));
+    if let Err(e) = write_tls_flight_with_mode(&mut writer, &response, write_mode, peer).await {
+        warn!(peer = %peer, error = %e, write_mode = ?write_mode, "Failed to write TLS ServerHello");
+        return HandshakeResult::Error(e);
     }
 
     debug!(
@@ -2124,6 +2286,10 @@ mod handshake_key_material_zeroization_security_tests;
 #[cfg(test)]
 #[path = "tests/handshake_baseline_invariant_tests.rs"]
 mod handshake_baseline_invariant_tests;
+
+#[cfg(test)]
+#[path = "tests/handshake_tls_flight_write_mode_tests.rs"]
+mod handshake_tls_flight_write_mode_tests;
 
 /// Compile-time guard: HandshakeSuccess holds cryptographic key material and
 /// must never be Copy.  A Copy impl would allow silent key duplication,
